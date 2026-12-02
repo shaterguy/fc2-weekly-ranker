@@ -21,6 +21,7 @@ import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -48,6 +49,13 @@ private const val TAG_PATH = "/bbs/tag.php"
 private const val UA = "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Chrome/151 Mobile Safari/537.36"
 private val SEOUL = ZoneId.of("Asia/Seoul")
 private val COUNT_TOKEN = Regex("(?<![A-Za-z0-9])(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?![A-Za-z0-9])")
+private const val RECOMMENDATION_MARKERS = ".fa-thumbs-up, .fa-thumbs-o-up, .fa-heart, .fa-heart-o, .wr-good"
+private const val RECOMMENDATION_NON_VALUE = "time, [itemprop=datePublished], [itemprop=dateModified], script, style"
+private const val RECOMMENDATION_BOUNDARY =
+    "$RECOMMENDATION_NON_VALUE, $RECOMMENDATION_MARKERS, .fa-comment, .fa-comments, .fa-commenting, .fa-eye, .fa-thumbs-down, .fa-thumbs-o-down, .wr-nogood"
+private val RECOMMENDATION_LABEL_VALUE = Regex(
+    """(?<![\p{L}\p{N}])(?:추천|좋아요)\s*수?\s*[:：]?\s*(\d{1,3}(?:,\d{3})+|\d+)(?![\d,]|\s*[.:-]\s*\d|/\d)(?=\s|$|[·|/])""",
+)
 private const val COMMENT_MARKERS = ".fa-comment, .fa-comments, .fa-comment-o, .fa-commenting, .fa-commenting-o"
 private val GET_RETRY_DELAYS_MILLIS = listOf(250L, 750L)
 
@@ -729,15 +737,16 @@ class AvseeClient(
         val media = if (includeMedia) parseMedia(doc, detailUrl) else emptyList()
         val boardTable = boardTableFromUrl(detailUrl)
         val tags = if (boardTable in setOf("javc", "javfc2", "javm")) parseDetailTags(doc) else emptyList()
+        val verifiedRecommendationCount = parseDetailRecommendationCount(doc)
         return RemotePost(
             id = id,
             url = detailUrl,
             title = title,
             postedAt = postedAt,
-            recommendationCount = parseRecommendation(doc),
+            recommendationCount = verifiedRecommendationCount ?: parseLegacyRankingRecommendation(doc) ?: 0,
             media = media,
             tags = tags,
-            detailRecommendationCount = parseDetailRecommendationCount(doc),
+            detailRecommendationCount = verifiedRecommendationCount,
             detailCommentCount = parseDetailCommentCount(doc),
         )
     }
@@ -760,8 +769,60 @@ class AvseeClient(
         return tags.values.toList()
     }
 
-    private fun parseListRecommendation(info: Element?): Int? =
-        parseListMetric(info, "(?:추천|좋아요)", ".fa-thumbs-up, .fa-thumbs-o-up, .fa-heart, .fa-heart-o, .wr-good")
+    private fun parseListRecommendation(info: Element?): Int? {
+        if (info == null) return null
+        return parseBoundedRecommendationMarker(info) ?: readRecommendationLabel(recommendationText(info))
+    }
+
+    // Jsoup's flat text can glue adjacent inline nodes ("7" and "2026.12.02").
+    private fun recommendationText(scope: Element): String {
+        val parts = mutableListOf<String>()
+        fun collect(node: Node) {
+            when (node) {
+                is TextNode -> node.text().trim().takeIf(String::isNotEmpty)?.let(parts::add)
+                is Element -> if (!node.`is`(RECOMMENDATION_NON_VALUE)) {
+                    node.childNodes().forEach(::collect)
+                }
+            }
+        }
+        collect(scope)
+        return parts.joinToString(" ")
+    }
+
+    private fun readRecommendationLabel(text: String): Int? =
+        RECOMMENDATION_LABEL_VALUE.find(text)?.groupValues?.get(1)?.let(::parseExactCount)
+
+    private fun parseExactCount(text: String): Int? =
+        COUNT_TOKEN.matchEntire(text.trim())?.value?.replace(",", "")?.toIntOrNull()
+
+    private fun parseBoundedRecommendationMarker(scope: Element): Int? {
+        markerLoop@ for (marker in scope.select(RECOMMENDATION_MARKERS)) {
+            parseExactCount(marker.text())?.let { return it }
+            var cursor = marker
+            while (cursor != scope) {
+                val parent = cursor.parent() ?: continue@markerLoop
+                for (sibling in parent.childNodes().drop(cursor.siblingIndex() + 1)) {
+                    val text = when (sibling) {
+                        is TextNode -> sibling.text()
+                        is Element -> {
+                            if (sibling.`is`(RECOMMENDATION_BOUNDARY) ||
+                                sibling.selectFirst(RECOMMENDATION_BOUNDARY) != null
+                            ) continue@markerLoop
+                            sibling.text()
+                        }
+                        else -> continue
+                    }.trim()
+                    if (text.isEmpty()) continue
+                    (parseExactCount(text) ?: readRecommendationLabel(text))?.let { return it }
+                    continue@markerLoop
+                }
+                // An icon-only wrapper can be followed by its adjacent value, not a distant one.
+                if (parent.text().isNotBlank()) continue@markerLoop
+                cursor = parent
+            }
+        }
+        return null
+    }
 
     private fun parseListMetric(info: Element?, label: String, markers: String): Int? {
         if (info == null) return null
@@ -993,11 +1054,23 @@ class AvseeClient(
     }
 
     private fun parseDetailRecommendationCount(doc: Document): Int? {
-        doc.selectFirst("#wr_good")?.text()?.let(::parseCountToken)?.let { return it }
-        doc.selectFirst(".view-good")?.let { scope ->
-            parseCountToken(scope.text())?.let { return it }
+        // Prefer the actual post's vote controls over the heading and any surrounding text.
+        for (selector in listOf("#wr_good", "#good_button strong, #good_button b", "#bo_v_act .bo_v_good strong, #bo_v_act .bo_v_good b")) {
+            doc.select(selector).firstNotNullOfOrNull { node ->
+                parseExactCount(node.text()) ?: readRecommendationLabel(recommendationText(node))
+            }?.let { return it }
         }
-        return parseMetricAfterMarker(doc.selectFirst(".view-head .panel-heading .ellipsis"), ".fa-thumbs-up")
+        doc.select(".view-head .panel-heading .ellipsis, .view-head, #bo_v_info, .bo_v_info")
+            .firstNotNullOfOrNull { scope ->
+                parseBoundedRecommendationMarker(scope) ?: readRecommendationLabel(recommendationText(scope))
+            }?.let { return it }
+        return doc.select(".view-good, #good_button, #bo_v_act .bo_v_good").firstNotNullOfOrNull { scope ->
+            if (scope.selectFirst(".fa-comment, .fa-comments, .fa-commenting, .fa-eye, .fa-thumbs-down, .wr-nogood") != null) {
+                null
+            } else {
+                parseExactCount(recommendationText(scope)) ?: readRecommendationLabel(recommendationText(scope))
+            }
+        }
     }
 
     private fun parseDetailCommentCount(doc: Document): Int? {
@@ -1018,33 +1091,20 @@ class AvseeClient(
         return null
     }
 
-    private fun parseRecommendation(doc: Document): Int {
-        doc.select("#wr_good, [onclick*=apms_good] b, .view-good b, #good_button strong, #bo_v_act .bo_v_good strong, [id*=good] strong, [class*=good] strong").forEach { node ->
-            Regex("\\d+").find(node.text())?.value?.toIntOrNull()?.let { return it }
-        }
-
-        val bodyText = doc.body()?.text().orEmpty()
-        listOf(
-            Regex("(?:추천|좋아요)\\s*(?:수)?\\s*[:：]?\\s*(\\d+)", RegexOption.IGNORE_CASE),
-            Regex("(\\d+)\\s*(?:추천|좋아요)", RegexOption.IGNORE_CASE),
-        ).forEach { pattern ->
-            pattern.find(bodyText)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
-        }
-
-        val infoText = doc.selectFirst("#bo_v_info, .bo_v_info")?.text().orEmpty()
+    // Retain the historical ranking fixture (comments, views, likes, then a posting date),
+    // but do not present its positional fallback as a verified detail-screen counter.
+    private fun parseLegacyRankingRecommendation(doc: Document): Int? {
+        val infoText = doc.selectFirst("#bo_v_info, .bo_v_info")?.text() ?: return null
         val dateStart = listOf(
-            Regex("20\\d{2}[-./]\\d{1,2}[-./]\\d{1,2}\\s+\\d{1,2}:\\d{2}"),
-            Regex("(?<!\\d)\\d{2}-\\d{2}-\\d{2}\\s+\\d{1,2}:\\d{2}"),
-            Regex("(?<!\\d)\\d{1,2}[.]\\d{1,2}\\s+\\d{1,2}:\\d{2}"),
-        ).firstNotNullOfOrNull { it.find(infoText)?.range?.first }
-        if (dateStart != null) {
-            val metrics = Regex("(?<![\\d.])\\d{1,9}(?![\\d.])")
-                .findAll(infoText.substring(0, dateStart))
-                .mapNotNull { it.value.toIntOrNull() }
-                .toList()
-            if (metrics.size >= 3) return metrics.last()
+            Regex("""20\d{2}[-./]\d{1,2}[-./]\d{1,2}\s+\d{1,2}:\d{2}"""),
+            Regex("""(?<!\d)\d{2}-\d{2}-\d{2}\s+\d{1,2}:\d{2}"""),
+            Regex("""(?<!\d)\d{1,2}[.]\d{1,2}\s+\d{1,2}:\d{2}"""),
+        ).firstNotNullOfOrNull { it.find(infoText)?.range?.first } ?: return null
+        val fields = infoText.substring(0, dateStart).trim().split(Regex("""\s+"""))
+        val counts = fields.takeLast(3).mapNotNull(::parseExactCount)
+        return counts.lastOrNull()?.takeIf {
+            counts.size == 3 && fields.size > 3 && parseExactCount(fields[fields.size - 4]) == null
         }
-        return 0
     }
 
     private fun parseMedia(doc: Document, detailUrl: String): List<RemoteMedia> {

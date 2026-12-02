@@ -64,7 +64,7 @@ object AppGraph {
             .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4, AppDatabase.MIGRATION_4_5)
             .build()
         searchDatabase = Room.databaseBuilder(app, SearchDatabase::class.java, "search.db")
-            .addMigrations(SearchDatabase.MIGRATION_1_2, SearchDatabase.MIGRATION_2_3, SearchDatabase.MIGRATION_3_4)
+            .addMigrations(SearchDatabase.MIGRATION_1_2, SearchDatabase.MIGRATION_2_3, SearchDatabase.MIGRATION_3_4, SearchDatabase.MIGRATION_4_5)
             .build()
         settings = SettingsStore(app)
         httpClient = OkHttpClient.Builder()

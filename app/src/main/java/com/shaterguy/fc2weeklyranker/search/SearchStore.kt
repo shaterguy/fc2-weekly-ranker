@@ -242,7 +242,7 @@ internal abstract class SearchDao {
 
 @Database(
     entities = [SearchSessionEntity::class, SearchResultEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 internal abstract class SearchDatabase : RoomDatabase() {
@@ -259,6 +259,13 @@ internal abstract class SearchDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE search_results ADD COLUMN commentCount INTEGER")
                 db.execSQL("ALTER TABLE search_results ADD COLUMN recommendationCount INTEGER")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Earlier parsers could cache fused date/count values; keep hits and session progress.
+                db.execSQL("UPDATE search_results SET recommendationCount = NULL WHERE recommendationCount IS NOT NULL")
             }
         }
 

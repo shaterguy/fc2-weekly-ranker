@@ -4,6 +4,8 @@ import com.shaterguy.fc2weeklyranker.domain.DateWindow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -19,6 +21,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
+import org.jsoup.select.QueryParser
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
@@ -49,6 +52,12 @@ private const val TAG_PATH = "/bbs/tag.php"
 private const val UA = "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 Chrome/151 Mobile Safari/537.36"
 private val SEOUL = ZoneId.of("Asia/Seoul")
 private val COUNT_TOKEN = Regex("(?<![A-Za-z0-9])(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?![A-Za-z0-9])")
+private val COMMENT_LABEL = Regex("(?:댓글)\\s*(?:수)?\\s*[:：]?\\s*(\\d+(?:,\\d{3})*)(?![\\d,])")
+private val VIEW_LABEL = Regex("(?:조회)\\s*(?:수)?\\s*[:：]?\\s*(\\d+(?:,\\d{3})*)(?![\\d,])")
+private val FULL_DATE = Regex("(20\\d{2})[-./](\\d{1,2})[-./](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+private val SHORT_DATE = Regex("(?<!\\d)(\\d{2})-(\\d{2})-(\\d{2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+private val MONTH_DAY = Regex("(?<!\\d)(\\d{1,2})[.](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+private val KST_TIMESTAMP = Regex("(20\\d{2})-(\\d{1,2})-(\\d{1,2})KST(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
 private const val RECOMMENDATION_MARKERS = ".fa-thumbs-up, .fa-thumbs-o-up, .fa-heart, .fa-heart-o, .wr-good"
 private const val RECOMMENDATION_NON_VALUE = "time, [itemprop=datePublished], [itemprop=dateModified], script, style"
 private const val RECOMMENDATION_BOUNDARY =
@@ -464,39 +473,82 @@ class AvseeClient(
         val posts = linkedMapOf<String, RemoteRankPost>()
         val dates = ConcurrentHashMap<String, LocalDate>().apply { putAll(knownDates) }
         var previousDate: LocalDate? = null
-        var page = 1
-        while (true) {
-            check(page <= MAX_CRAWL_BOARD_REQUESTS) { "태그 검색의 날짜 범위를 확인할 수 없습니다." }
-            val pageUrl = buildTagSearchUrl(baseUrl, query, page, "")
-            val html = fetchApplicationPage(pageUrl, firstUrl.takeIf { page > 1 })
-            val parsed = parseTagPage(html, pageUrl, "")
-            if (parsed.posts.isEmpty()) break
-            val rows = parsed.posts.map { post ->
-                post.postedAt?.let { dates[post.id] = it.atZone(SEOUL).toLocalDate() }
-                BoardRow(post.id, post.url, post.title, post.commentCount)
-            }
-            val pageDates = resolveBoardDates(rows, pageUrl, window.upperInclusive, dates)
-            check(previousDate?.isBefore(pageDates.first()) != true) {
-                "태그 검색 결과의 작성일 순서를 확인할 수 없습니다."
-            }
-            parsed.posts.zip(pageDates).forEach { (post, date) ->
-                if (date in window.startDate..window.endDate) {
-                    val postedAt = post.postedAt ?: date.atStartOfDay(SEOUL).toInstant()
-                    if (window.contains(postedAt)) {
-                        posts.putIfAbsent(
-                            post.id,
-                            RemoteRankPost(post.id, post.url, post.title, postedAt, post.commentCount, post.recommendationCount),
-                        )
+        // Keep LTX in page order even if the server returns later pages first.
+        // Do not fail a finished window because a speculative older page failed.
+        supervisorScope {
+            val pending = mutableMapOf<Int, Deferred<TagPage>>()
+            try {
+                var page = 1
+                var frontier = 1
+                while (true) {
+                    check(page <= MAX_CRAWL_BOARD_REQUESTS) { "태그 검색의 날짜 범위를 확인할 수 없습니다." }
+                    val pageUrl = buildTagSearchUrl(baseUrl, query, page, "")
+                    val end = minOf(frontier, page + MAX_CONCURRENT_HTTP_REQUESTS - 1, MAX_CRAWL_BOARD_REQUESTS)
+                    for (number in page..end) {
+                        pending.getOrPut(number) {
+                            async {
+                                val url = buildTagSearchUrl(baseUrl, query, number, "")
+                                readTagPage(url, firstUrl.takeIf { number > 1 }, "")
+                            }
+                        }
                     }
+                    val parsed = pending.getValue(page).await()
+                    pending.remove(page)
+                    frontier = maxOf(frontier, parsed.totalPages)
+                    if (parsed.posts.isEmpty()) break
+                    val rows = parsed.posts.map { post ->
+                        post.postedAt?.let { dates[post.id] = it.atZone(SEOUL).toLocalDate() }
+                        BoardRow(post.id, post.url, post.title, post.commentCount)
+                    }
+                    val pageDates = resolveBoardDates(rows, pageUrl, window.upperInclusive, dates)
+                    check(previousDate?.isBefore(pageDates.first()) != true) {
+                        "태그 검색 결과의 작성일 순서를 확인할 수 없습니다."
+                    }
+                    parsed.posts.zip(pageDates).forEach { (post, date) ->
+                        if (date in window.startDate..window.endDate) {
+                            val postedAt = post.postedAt ?: date.atStartOfDay(SEOUL).toInstant()
+                            if (window.contains(postedAt)) {
+                                posts.putIfAbsent(
+                                    post.id,
+                                    RemoteRankPost(post.id, post.url, post.title, postedAt, post.commentCount, post.recommendationCount),
+                                )
+                            }
+                        }
+                    }
+                    val lastDate = pageDates.last()
+                    previousDate = lastDate
+                    if (lastDate.isBefore(window.startDate) || page >= frontier) break
+                    page += 1
                 }
+            } finally {
+                pending.values.forEach { it.cancel() }
             }
-            val lastDate = pageDates.last()
-            previousDate = lastDate
-            if (lastDate.isBefore(window.startDate) || page >= parsed.totalPages) break
-            page += 1
         }
         posts.values.toList()
     }
+
+    // Parsing also establishes readiness. Reuse the accepted parse only for
+    // this exact response, never for another query or a navigation fallback.
+    private suspend fun <T : Any> readResults(
+        url: String,
+        referer: String?,
+        parse: (String) -> T,
+        hasRows: (T) -> Boolean,
+    ): T {
+        val transport = applicationPageTransport ?: return parse(fetchApplicationPage(url, referer))
+        var accepted: Pair<String, T>? = null
+        val html = transport.fetchSearchPage(url, referer) { body ->
+            val result = parse(body)
+            hasRows(result).also { if (it) accepted = body to result }
+        }
+        return accepted?.takeIf { it.first === html }?.second ?: parse(html)
+    }
+
+    internal suspend fun readSearchPage(url: String, referer: String?) =
+        readResults(url, referer, { parseSearchPage(it, url) }, { it.posts.isNotEmpty() })
+
+    internal suspend fun readTagPage(url: String, referer: String?, boardTable: String) =
+        readResults(url, referer, { parseTagPage(it, url, boardTable) }, { it.posts.isNotEmpty() })
 
     suspend fun searchPosts(
         baseUrl: String,
@@ -507,17 +559,25 @@ class AvseeClient(
         require(term.isNotEmpty()) { "검색어를 입력해 주세요." }
 
         val firstUrl = buildSearchUrl(baseUrl, term, 1, boardTable)
-        val first = parseSearchPage(fetch(firstUrl), firstUrl)
+        val first = readSearchPage(firstUrl, null)
         val out = LinkedHashMap<String, RemoteSearchPost>()
         first.posts.forEach { post -> mergeSearchPost(out, post) }
 
         var page = 2
-        while (page <= first.totalPages) {
+        var lastPage = first.totalPages
+        while (page <= lastPage) {
             currentCoroutineContext().ensureActive()
-            val pageUrl = buildSearchUrl(baseUrl, term, page, boardTable)
-            val parsed = parseSearchPage(fetch(pageUrl, firstUrl), pageUrl)
-            parsed.posts.forEach { post -> mergeSearchPost(out, post) }
-            page += 1
+            val end = minOf(lastPage, page + MAX_CONCURRENT_HTTP_REQUESTS - 1)
+            val batch = coroutineScope {
+                (page..end).map { number ->
+                    async { readSearchPage(buildSearchUrl(baseUrl, term, number, boardTable), firstUrl) }
+                }.awaitAll()
+            }
+            batch.forEach { parsed ->
+                parsed.posts.forEach { post -> mergeSearchPost(out, post) }
+                lastPage = maxOf(lastPage, parsed.totalPages)
+            }
+            page = end + 1
         }
         out.values.toList()
     }
@@ -531,7 +591,7 @@ class AvseeClient(
         require(term.isNotEmpty()) { "태그를 입력해 주세요." }
 
         val firstUrl = buildTagSearchUrl(baseUrl, term, 1, boardTable)
-        val first = parseTagPage(fetch(firstUrl), firstUrl, boardTable)
+        val first = readTagPage(firstUrl, null, boardTable)
         val out = LinkedHashMap<String, RemoteTagPost>()
         first.posts.forEach { post -> out.putIfAbsent(post.id, post) }
 
@@ -544,7 +604,7 @@ class AvseeClient(
                 (page..batchEnd).map { currentPage ->
                     async {
                         val pageUrl = buildTagSearchUrl(baseUrl, term, currentPage, boardTable)
-                        parseTagPage(fetch(pageUrl, firstUrl), pageUrl, boardTable)
+                        readTagPage(pageUrl, firstUrl, boardTable)
                     }
                 }.awaitAll()
             }
@@ -598,19 +658,20 @@ class AvseeClient(
         val doc = Jsoup.parse(html, pageUrl)
         val posts = LinkedHashMap<String, RemoteSearchPost>()
         val boardTable = decodedQueryParam(pageUrl, "onetable")?.takeIf(String::isNotBlank) ?: "javfc2"
+        val titleLinks = QueryParser.parse(".search-result-title a[href], .media-heading a[href]")
+        val metrics = QueryParser.parse(".search-result-meta, .search-result-info, .search-result-stats, .search-meta, .media-info")
         doc.select(".search-results .search-result, #at-main .search-media .media").forEach { row ->
-            val link = row.select(".search-result-title a[href], .media-heading a[href]")
-                .firstOrNull { postIdFromUrl(it.absUrl("href"), boardTable) != null }
-                ?: return@forEach
-            val url = link.absUrl("href").takeIf(String::isNotBlank) ?: return@forEach
-            val id = postIdFromUrl(url, boardTable) ?: return@forEach
+            val (link, url, id) = row.select(titleLinks).firstNotNullOfOrNull { link ->
+                val url = link.absUrl("href")
+                postIdFromUrl(url, boardTable)?.let { Triple(link, url, it) }
+            } ?: return@forEach
             val title = link.text().trim().takeIf(String::isNotBlank) ?: "게시물 $id"
-            val info = row.selectFirst(".search-result-meta, .search-result-info, .search-result-stats, .search-meta, .media-info")
+            val info = row.selectFirst(metrics)
             val normalized = RemoteSearchPost(
                 id,
                 url.substringBefore('#'),
                 title,
-                commentCount = parseListMetric(info, "댓글", COMMENT_MARKERS),
+                commentCount = parseListMetric(info, COMMENT_LABEL, COMMENT_MARKERS),
                 recommendationCount = parseListRecommendation(info),
             )
             mergeSearchPost(posts, normalized)
@@ -641,15 +702,17 @@ class AvseeClient(
     ): TagPage {
         val doc = Jsoup.parse(html, pageUrl)
         val posts = LinkedHashMap<String, RemoteTagPost>()
+        val titleLinks = QueryParser.parse(".tag-result-title a[href], .media-heading a[href]")
+        val metrics = QueryParser.parse(".tag-result-meta, .media-info")
         doc.select(".tag-results .tag-result, .tagbox-media .media, .post-wrap .media").forEach { row ->
-            val preferredLinks = row.select(".tag-result-title a[href], .media-heading a[href]")
+            val preferredLinks = row.select(titleLinks)
             val candidateLinks = if (preferredLinks.isNotEmpty()) preferredLinks else row.select("a[href]")
-            val link = candidateLinks.firstOrNull { tagResultId(it.absUrl("href"), pageUrl, boardTable) != null }
-                ?: return@forEach
-            val url = link.absUrl("href")
-            val id = tagResultId(url, pageUrl, boardTable) ?: return@forEach
+            val (link, url, id) = candidateLinks.firstNotNullOfOrNull { link ->
+                val url = link.absUrl("href")
+                tagResultId(url, pageUrl, boardTable)?.let { Triple(link, url, it) }
+            } ?: return@forEach
             val title = link.text().trim().takeIf(String::isNotBlank) ?: "게시물 $id"
-            val info = row.selectFirst(".tag-result-meta, .media-info")
+            val info = row.selectFirst(metrics)
             val (commentCount, viewCount) = parseTagMetrics(info) ?: return@forEach
             val postedAt = info?.let { parsePostedAt(it, referenceInstant) }
             posts.putIfAbsent(
@@ -708,12 +771,12 @@ class AvseeClient(
         val doc = Jsoup.parse(html, baseUrl)
         val rows = LinkedHashMap<String, BoardRow>()
         val boardTable = boardTableFromUrl(baseUrl) ?: "javfc2"
+        val titleLinks = QueryParser.parse("h2 a[href]")
         doc.select("#fboardlist .list-item").forEach { item ->
-            val link = item.select("h2 a[href]")
-                .firstOrNull { postIdFromUrl(it.absUrl("href"), boardTable) != null }
-                ?: return@forEach
-            val url = link.absUrl("href").takeIf(String::isNotBlank) ?: return@forEach
-            val id = postIdFromUrl(url, boardTable) ?: return@forEach
+            val (link, url, id) = item.select(titleLinks).firstNotNullOfOrNull { link ->
+                val url = link.absUrl("href")
+                postIdFromUrl(url, boardTable)?.let { Triple(link, url, it) }
+            } ?: return@forEach
             val title = link.text().trim().takeIf(String::isNotBlank) ?: "게시물 $id"
             val commentCount = parseBoardCommentCount(item, title)
                 ?: error("게시판 댓글수를 찾을 수 없습니다. 사이트 목록 형식이 변경되었는지 확인해 주세요. (post=$id)")
@@ -824,9 +887,9 @@ class AvseeClient(
         return null
     }
 
-    private fun parseListMetric(info: Element?, label: String, markers: String): Int? {
+    private fun parseListMetric(info: Element?, label: Regex, markers: String): Int? {
         if (info == null) return null
-        Regex("(?:$label)\\s*(?:수)?\\s*[:：]?\\s*(\\d+(?:,\\d{3})*)(?![\\d,])")
+        label
             .find(info.text())?.groupValues?.get(1)?.let(::parseCountToken)?.let { return it }
 
         val marker = info.selectFirst(markers) ?: return null
@@ -850,8 +913,8 @@ class AvseeClient(
     private fun parseTagMetrics(info: Element?): Pair<Int, Int>? {
         if (info == null) return null
         val text = info.text()
-        val comment = parseListMetric(info, "댓글", COMMENT_MARKERS)
-        val views = parseListMetric(info, "조회", ".fa-eye")
+        val comment = parseListMetric(info, COMMENT_LABEL, COMMENT_MARKERS)
+        val views = parseListMetric(info, VIEW_LABEL, ".fa-eye")
         if (comment != null && views != null) return comment to views
         if (info.selectFirst(".fa-comment") == null || info.selectFirst(".fa-eye") == null) return null
         val metrics = COUNT_TOKEN.findAll(text)
@@ -997,17 +1060,17 @@ class AvseeClient(
         ).distinct()
 
         for (text in texts) {
-            Regex("(20\\d{2})[-./](\\d{1,2})[-./](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+            FULL_DATE
                 .find(text)?.let { match ->
                     val g = match.groupValues
                     return localInstant(g[1].toInt(), g[2].toInt(), g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6])
                 }
-            Regex("(?<!\\d)(\\d{2})-(\\d{2})-(\\d{2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+            SHORT_DATE
                 .find(text)?.let { match ->
                     val g = match.groupValues
                     return localInstant(2000 + g[1].toInt(), g[2].toInt(), g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6])
                 }
-            Regex("(?<!\\d)(\\d{1,2})[.](\\d{1,2})\\s+(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+            MONTH_DAY
                 .find(text)?.let { match ->
                     val g = match.groupValues
                     return inferYearlessInstant(
@@ -1024,7 +1087,7 @@ class AvseeClient(
     }
 
     private fun parsePublishedContent(value: String): Instant? {
-        Regex("(20\\d{2})-(\\d{1,2})-(\\d{1,2})KST(\\d{1,2}):(\\d{2})(?::(\\d{2}))?")
+        KST_TIMESTAMP
             .matchEntire(value.trim())?.let { match ->
                 val g = match.groupValues
                 return localInstant(g[1].toInt(), g[2].toInt(), g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6])

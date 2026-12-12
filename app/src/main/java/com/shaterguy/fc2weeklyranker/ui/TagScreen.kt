@@ -168,7 +168,8 @@ fun TagResultsScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.padding(8.dp))
                 val pageText = progress?.let { " · 페이지 ${it.completedPages}/${it.totalPages}" }.orEmpty()
-                Text("태그 게시물을 불러오는 중… ${displayed.size}건$pageText")
+                Text(if (progress == null && displayed.isNotEmpty()) "이전 결과를 표시하고 있습니다. 최신 태그를 확인 중입니다."
+                    else "태그 게시물을 불러오는 중… ${displayed.size}건$pageText")
             }
         }
         if (message != null) {

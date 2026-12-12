@@ -1,10 +1,16 @@
 package com.shaterguy.fc2weeklyranker.search
 
+import com.shaterguy.fc2weeklyranker.network.RemoteSearchPost
+import com.shaterguy.fc2weeklyranker.network.SearchPage
 import com.shaterguy.fc2weeklyranker.network.isTransientNetworkError
 import com.shaterguy.fc2weeklyranker.network.retryTransientGet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -19,6 +25,103 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 class SearchRuntimeTest {
+    private val request = SearchRequest("test", "needle", "https://fixture.invalid", "JAV")
+
+    @Test
+    fun `out of order replies extend pagination and commit in order with four reads at most`() = runTest {
+        val dao = RecordingSearchDao()
+        val responses = mutableListOf<Int>()
+        var active = 0
+        var peak = 0
+        val result = SearchRunner.runPages(request, dao) { page ->
+            peak = maxOf(peak, ++active)
+            delay((9 - page) * 10L)
+            active--
+            responses += page
+            SearchPage(listOf(RemoteSearchPost("$page", "/$page", "item")), if (page == 3) 8 else 6)
+        }
+        assertEquals(SearchRunResult.COMPLETED, result)
+        assertEquals(4, peak)
+        assertEquals(listOf(1, 5, 4, 3, 2), responses.take(5))
+        assertEquals((1..8).toList(), dao.committed)
+        assertEquals((1..8).map { "jav:$it" }, dao.rows.keys.toList())
+    }
+
+    @Test
+    fun `later failure retains earlier pages and cancels speculative reads`() = runTest {
+        val dao = RecordingSearchDao()
+        val cancelled = mutableSetOf<Int>()
+        val result = SearchRunner.runPages(request, dao) { page ->
+            when (page) {
+                1 -> SearchPage(emptyList(), 5)
+                2 -> { delay(50); SearchPage(emptyList(), 5) }
+                3 -> error("later failure")
+                else -> try { awaitCancellation() } finally { cancelled += page }
+            }
+        }
+        assertEquals(SearchRunResult.FAILED, result)
+        assertEquals(listOf(1, 2), dao.committed)
+        assertEquals(setOf(4, 5), cancelled)
+        assertEquals(3, dao.session?.nextPage)
+    }
+
+    @Test
+    fun `cancellation during prefetch leaves the cursor resumable and stale writes stop the window`() = runTest {
+        val dao = RecordingSearchDao()
+        val cancelled = mutableSetOf<Int>()
+        val running = async {
+            SearchRunner.runPages(request, dao) { page ->
+                if (page == 1) SearchPage(emptyList(), 5)
+                else try { awaitCancellation() } finally { cancelled += page }
+            }
+        }
+        runCurrent()
+        running.cancelAndJoin()
+        assertEquals(setOf(2, 3, 4, 5), cancelled)
+        assertEquals(2, dao.session?.nextPage)
+        val resumed = SearchRunner.runPages(request, dao) { page ->
+            if (page == 3) {
+                delay(5)
+                dao.session = dao.session!!.copy(token = "replacement")
+            }
+            SearchPage(emptyList(), 5)
+        }
+        assertEquals(SearchRunResult.STALE, resumed)
+        assertEquals(listOf(1, 2), dao.committed)
+        assertEquals("replacement", dao.session?.token)
+        assertEquals(SearchStatus.RUNNING, dao.session?.status)
+    }
+
+    @Test
+    fun `batch insert merges only duplicate hits preserving first appearance and page idempotency`() = runTest {
+        val dao = RecordingSearchDao()
+        val a = RemoteSearchPost("a", "/a", "original", 2, 4, null)
+        val b = RemoteSearchPost("b", "/b", "other")
+        val repeated = a.copy(title = "later", occurrenceCount = 3, commentCount = 1, recommendationCount = 8)
+        dao.prepareSession(request)
+        assertTrue(dao.storePage(request.token, 1, 2, listOf(a, b, repeated), 1L, request.sourceKey))
+        assertTrue(dao.storePage(request.token, 2, 2, listOf(repeated), 2L, request.sourceKey))
+        assertTrue(dao.storePage(request.token, 2, 2, listOf(repeated), 3L, request.sourceKey))
+        assertEquals(listOf(3, 1), dao.batchSizes)
+        assertEquals(listOf("a", "a"), dao.merged)
+        assertEquals(a.copy(occurrenceCount = 8, recommendationCount = 8), dao.rows.getValue("a").toRemote())
+        assertTrue(dao.rows.getValue("a").sequence < dao.rows.getValue("b").sequence)
+        assertEquals(SearchRunResult.COMPLETED, SearchRunner.runPages(request, dao) { error("No extra page") })
+    }
+
+    @Test
+    fun `excessive page count is rejected before requesting subsequent pages`() = runTest {
+        val dao = RecordingSearchDao()
+        val requested = mutableListOf<Int>()
+        val result = SearchRunner.runPages(request, dao) { page ->
+            requested += page
+            SearchPage(emptyList(), 501)
+        }
+        assertEquals(SearchRunResult.FAILED, result)
+        assertEquals(listOf(1), requested)
+        assertTrue(dao.committed.isEmpty())
+    }
+
     @Test
     fun `direct search execution invokes runner immediately and tracks activity`() = runTest {
         val started = CompletableDeferred<SearchRequest>()
@@ -172,5 +275,56 @@ class SearchRuntimeTest {
 
         gate.invalidate()
         assertFalse(gate.isCurrent("session", second))
+    }
+}
+
+// Keep the real prepareSession/storePage transactions and replace only the SQL operations.
+private class RecordingSearchDao : SearchDao() {
+    var session: SearchSessionEntity? = null
+    val rows = linkedMapOf<String, SearchResultEntity>()
+    val committed = mutableListOf<Int>()
+    val batchSizes = mutableListOf<Int>()
+    val merged = mutableListOf<String>()
+
+    override fun observeSession(sourceKey: String): Flow<SearchSessionEntity?> = error("unused")
+    override fun observeResults(sourceKey: String): Flow<List<SearchResultEntity>> = error("unused")
+    override suspend fun currentSession(sourceKey: String) = session?.takeIf { it.sourceKey == sourceKey }
+    override suspend fun upsertSession(session: SearchSessionEntity) { this.session = session }
+    override suspend fun clearResults() = rows.clear()
+
+    override suspend fun insertResults(results: List<SearchResultEntity>): List<Long> {
+        batchSizes += results.size
+        return results.map { if (rows.putIfAbsent(it.postId, it) == null) it.sequence else -1L }
+    }
+
+    override suspend fun updateResultCounts(
+        token: String, postId: String, delta: Int, comments: Int?, recommendations: Int?,
+    ): Int {
+        val old = rows.getValue(postId)
+        merged += postId
+        rows[postId] = old.copy(
+            occurrenceCount = old.occurrenceCount + delta,
+            commentCount = listOfNotNull(old.commentCount, comments).maxOrNull(),
+            recommendationCount = listOfNotNull(old.recommendationCount, recommendations).maxOrNull(),
+        )
+        return 1
+    }
+
+    override suspend fun updateProgress(
+        token: String, sourceKey: String, nextPage: Int, totalPages: Int, updatedAt: Long,
+    ): Int {
+        committed += nextPage - 1
+        session = session!!.copy(nextPage = nextPage, totalPages = totalPages)
+        return 1
+    }
+
+    override suspend fun complete(token: String, updatedAt: Long) =
+        finishRunning(token, SearchStatus.COMPLETED, "", updatedAt)
+    override suspend fun fail(token: String, message: String, updatedAt: Long) =
+        finishRunning(token, SearchStatus.FAILED, message, updatedAt)
+    override suspend fun finishRunning(token: String, status: String, message: String, updatedAt: Long): Int {
+        val current = session?.takeIf { it.token == token && it.status == SearchStatus.RUNNING } ?: return 0
+        session = current.copy(status = status)
+        return 1
     }
 }

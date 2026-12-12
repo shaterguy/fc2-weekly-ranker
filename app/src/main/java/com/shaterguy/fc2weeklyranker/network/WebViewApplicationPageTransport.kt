@@ -21,9 +21,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.net.URI
@@ -36,10 +38,50 @@ interface ApplicationPageTransport {
 
     suspend fun fetchRankingPage(url: String, referer: String? = null): String = fetch(url, referer)
 
+    suspend fun fetchSearchPage(url: String, referer: String?, usable: (String) -> Boolean): String =
+        fetch(url, referer)
+
     suspend fun <T> withConnectionValidationOrigin(
         baseUrl: String,
         validate: suspend (ApplicationPageTransport) -> T,
     ): T = validate(this)
+}
+
+// The turnstile prevents new reads from overtaking a waiting navigation. A
+// navigation, reset or close owns all slots. A cancelled waiter returns even
+// the permits it acquired before cancellation.
+internal class BrowserAccess {
+    private val admission = Mutex()
+    private val slots = Semaphore(LIMIT)
+
+    suspend fun <T> read(block: suspend () -> T): T = acquire(1, block)
+    suspend fun <T> exclusive(block: suspend () -> T): T = acquire(LIMIT, block)
+
+    suspend fun ifIdle(block: suspend () -> Unit) {
+        if (!admission.tryLock()) return
+        try {
+            if (slots.availablePermits == LIMIT) block()
+        } finally {
+            admission.unlock()
+        }
+    }
+
+    private suspend fun <T> acquire(count: Int, block: suspend () -> T): T {
+        var held = 0
+        try {
+            admission.withLock {
+                repeat(count) {
+                    slots.acquire()
+                    held++
+                }
+            }
+            return block()
+        } finally {
+            repeat(held) { slots.release() }
+        }
+    }
+
+    private companion object { const val LIMIT = 4 }
 }
 
 internal class WebViewApplicationPageTransport(
@@ -51,7 +93,7 @@ internal class WebViewApplicationPageTransport(
     private val fixtureDiagnostic: ((String) -> Unit)? = null,
 ) : ApplicationPageTransport {
     private val appContext = context.applicationContext
-    private val mutex = Mutex()
+    private val access = BrowserAccess()
     private var session: BrowserSession? = null
     private val htmlRequestSequence = AtomicLong()
 
@@ -125,21 +167,60 @@ internal class WebViewApplicationPageTransport(
     )
 
     override suspend fun fetch(url: String, referer: String?): String =
-        fetchPage(url, referer, rankingHtml = false)
+        navigate(validatedTarget(url), referer)
 
     override suspend fun fetchRankingPage(url: String, referer: String?): String =
-        fetchPage(url, referer, rankingHtml = true)
+        if (isRankingHtmlTarget(url)) readHtml(url, referer, ranking = true) { isUsableRankingHtml(it, url) }
+        else fetch(url, referer)
 
-    private suspend fun fetchPage(url: String, referer: String?, rankingHtml: Boolean): String = mutex.withLock {
+    override suspend fun fetchSearchPage(url: String, referer: String?, usable: (String) -> Boolean): String =
+        if (URI(url).rawPath in SEARCH_PATHS) readHtml(url, referer, ranking = false, usable)
+        else fetch(url, referer)
+
+    private suspend fun readHtml(
+        url: String,
+        referer: String?,
+        ranking: Boolean,
+        usable: (String) -> Boolean,
+    ): String {
         val target = validatedTarget(url)
+        val origin = requireNotNull(applicationPageOrigin(url))
+        var active: BrowserSession? = null
+        val html = try {
+            access.read {
+                val current = session?.takeIf { it.origin == origin } ?: return@read null
+                requireConfigured(origin)
+                active = current
+                tryHtml(current, url, referer, usable)?.body
+            }
+        } catch (error: CancellationException) {
+            // Each script has already aborted its own request. Never tear down
+            // another reader's page or a replacement browser.
+            withContext(NonCancellable) {
+                access.ifIdle { if (active != null && session === active) resetSession() }
+            }
+            throw error
+        }
+        if (html != null) return html
+        // Never upgrade while holding a read permit. A cold session first needs
+        // the normal bootstrap. Failed fast reads fall back to navigation once.
+        return navigate(target, referer, ranking, usable.takeIf { active == null })
+    }
+
+    private suspend fun navigate(
+        target: URI,
+        referer: String?,
+        ranking: Boolean = false,
+        afterBootstrap: ((String) -> Boolean)? = null,
+    ): String = access.exclusive {
         var lastFailure: Throwable? = null
         repeat(MAX_SESSION_ATTEMPTS) { attempt ->
             var retryFailure = true
             try {
                 val current = withPageFailureStage(PageFailureStage.SESSION) { ensureSession(target) }
                 val result = withPageFailureStage(PageFailureStage.DOCUMENT) {
-                    if (rankingHtml) fetchRankingInSession(current, target.toString(), referer)
-                    else fetchInSession(current, target.toString(), referer)
+                    afterBootstrap?.let { tryHtml(current, target.toString(), referer, it) }
+                        ?: fetchInSession(current, target.toString(), referer, requireNewDocument = ranking)
                 }
                 retryFailure = !result.httpFailureAfterTimeout
                 val failureReason = classifyApplicationDocumentFailure(
@@ -150,7 +231,7 @@ internal class WebViewApplicationPageTransport(
                 )
                 if (failureReason == null) {
                     requireAllowedFinalUrl(current, result.finalUrl)
-                    return@withLock result.body
+                    return@exclusive result.body
                 }
                 if (failureReason == PageFailureReason.AUTHENTICATION) {
                     throw PageLoadException(PageFailureStage.DOCUMENT, PageFailureReason.AUTHENTICATION)
@@ -192,6 +273,12 @@ internal class WebViewApplicationPageTransport(
         return uri
     }
 
+    private suspend fun requireConfigured(origin: String) {
+        require(configuredOrigins().any { configuredApplicationOrigin(it) == origin }) {
+            "설정되지 않은 사이트로 이동할 수 없습니다."
+        }
+    }
+
     private suspend fun ensureSession(target: URI): BrowserSession {
         if (fixtureResponse != null || fixtureDiagnostic != null) {
             require(target.host.equals("fixture.invalid", ignoreCase = true)) {
@@ -199,8 +286,7 @@ internal class WebViewApplicationPageTransport(
             }
         }
         val origin = requireNotNull(applicationPageOrigin(target.toString()))
-        val configured = configuredOrigins().mapNotNull(::configuredApplicationOrigin).toSet()
-        require(origin in configured) { "설정되지 않은 사이트로 이동할 수 없습니다." }
+        requireConfigured(origin)
         session?.takeIf { it.origin == origin }?.let { return it }
         resetSession()
         val allowedHosts = setOf(target.host.lowercase())
@@ -449,14 +535,21 @@ internal class WebViewApplicationPageTransport(
         }
     }
 
-    private suspend fun fetchRankingInSession(
+    private suspend fun tryHtml(
         current: BrowserSession,
         url: String,
         referer: String?,
-    ): PageResult {
+        usable: (String) -> Boolean,
+    ): PageResult? {
         // Use the existing pinned browser session; do not export its cookie jar.
-        val snapshot = pageSnapshot(current.webView)
-        val canFetch = isRankingHtmlTarget(url) && snapshot != null &&
+        val snapshot = try {
+            withTimeoutOrNull(2_000L) { pageSnapshot(current.webView) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        val canFetch = snapshot != null &&
             isAllowedUrl(current, snapshot.optString("url")) &&
             !looksLikeChallenge(snapshot.optString("title"), snapshot.optString("text"))
         if (canFetch) {
@@ -481,13 +574,17 @@ internal class WebViewApplicationPageTransport(
                 if (result.optInt("status") in 200..299 && body.length <= MAX_BODY_CHARS &&
                     isRequestedDocument(current.allowedHosts, url, finalUrl) &&
                     !looksLikeChallenge("", body) &&
-                    withContext(Dispatchers.Default) { isUsableRankingHtml(body, url) }
+                    withContext(Dispatchers.Default) { usable(body) }
                 ) {
                     return PageResult(result.optInt("status"), finalUrl, body)
                 }
             } catch (error: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
-                // A fetch timeout gets one normal browser navigation, as do redirects.
+                // The navigation path has its own timeout and HTTP diagnostics.
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // A malformed response or parser rejection still gets a full document.
             } finally {
                 withContext(NonCancellable) {
                     runCatching {
@@ -498,7 +595,7 @@ internal class WebViewApplicationPageTransport(
         }
         // Challenges, redirects, unsupported markup and HTTP errors keep the previous
         // navigation/status/recovery contract instead of becoming empty data.
-        return fetchInSession(current, url, referer, requireNewDocument = true)
+        return null
     }
 
     private fun isCurrentMainFrame(
@@ -589,7 +686,7 @@ internal class WebViewApplicationPageTransport(
         "${uri.scheme}://${uri.host}${uri.path.orEmpty()}"
     }.getOrDefault("unavailable")
 
-    internal suspend fun close() = mutex.withLock { resetSession() }
+    internal suspend fun close() = access.exclusive { resetSession() }
 
     private suspend fun resetSession() {
         val old = session
@@ -605,6 +702,7 @@ internal class WebViewApplicationPageTransport(
     }
 
     companion object {
+        private val SEARCH_PATHS = setOf("/bbs/search.php", "/bbs/tag.php")
         private val READY_STATES = setOf("interactive", "complete")
         private const val CHALLENGE_TITLE = "Just a moment..."
         private const val MAX_SESSION_ATTEMPTS = 2
@@ -613,7 +711,7 @@ internal class WebViewApplicationPageTransport(
         private const val BOOTSTRAP_TIMEOUT_MILLIS = 50_000L
         private const val FETCH_TIMEOUT_MILLIS = 30_000L
         private const val POLL_MILLIS = 250L
-        private const val HTML_POLL_MILLIS = 25L
+        private const val HTML_POLL_MILLIS = 16L
         private const val REBOOT_DELAY_MILLIS = 250L
     }
 }

@@ -5,7 +5,7 @@ import org.jsoup.Jsoup
 import java.net.URI
 import java.net.URLDecoder
 
-/** Only ranking GETs may use the HTML-only path. Search/login/media keep navigation. */
+/** Ranking allowlist. Search opts in separately. Login and media keep navigation. */
 internal fun isRankingHtmlTarget(url: String): Boolean = runCatching {
     val uri = URI(url)
     val path = uri.path.orEmpty()

@@ -63,6 +63,70 @@ class RankingHtmlTransportTest {
         assertEquals(0, RankingBrowserShadow.activeSlots)
     }
 
+    @Test fun sharedBrowserKeepsOtherReadersAliveWhenOneIsCancelled() = runBlocking<Unit> {
+        warm()
+        RankingBrowserShadow.holdResult = true
+        val reads = List(4) { async(Dispatchers.Default) { transport.fetchRankingPage(BOARD) } }
+        waitUntil { RankingBrowserShadow.activeSlots == 4 }
+        val before = RankingBrowserShadow.documents.size
+        val detail = async(Dispatchers.Default) { transport.fetch("$ORIGIN/javfc2/43") }
+        reads.first().cancel()
+        waitUntil { reads.first().isCompleted }
+        assertEquals(3, RankingBrowserShadow.activeSlots)
+        assertFalse(Shadows.shadowOf(RankingBrowserShadow.views.first()).wasDestroyCalled())
+        assertEquals(before, RankingBrowserShadow.documents.size)
+        RankingBrowserShadow.holdResult = false
+        waitUntil { detail.isCompleted }
+        reads.drop(1).forEach { assertTrue(it.await().contains("FETCH_RESULT")) }
+        assertTrue(detail.await().contains("NAVIGATION_RESULT"))
+        assertEquals(0, RankingBrowserShadow.activeSlots)
+    }
+
+    @Test fun textAndTagReadVerifiedRowsWithoutLoadingAnotherDocument() = runBlocking<Unit> {
+        warm()
+        val parser = AvseeClient(OkHttpClient(), applicationPageTransport = transport)
+        val search = parser.buildSearchUrl(ORIGIN, "fixture", 1)
+        val tag = parser.buildTagSearchUrl(ORIGIN, "fixture", 1, "javfc2")
+        val before = RankingBrowserShadow.documents.size
+        RankingBrowserShadow.reply = Reply(200, search, """
+            <div class='search-results'><div class='search-result'>
+            <div class='search-result-title'><a href='/javfc2/41'>First</a></div></div></div>
+        """)
+        val first = async(Dispatchers.Default) { parser.readSearchPage(search, null) }
+        waitUntil { first.isCompleted }
+        assertEquals("41", first.await().posts.single().id)
+        RankingBrowserShadow.reply = Reply(200, tag, """
+            <div class='tag-results'><div class='tag-result'>
+            <div class='tag-result-title'><a href='/javfc2/42'>Next</a></div>
+            <div class='tag-result-meta'><i class='fa fa-comment'></i> 3 <i class='fa fa-eye'></i> 9</div>
+            </div></div>
+        """)
+        val next = async(Dispatchers.Default) { parser.readTagPage(tag, null, "javfc2") }
+        waitUntil { next.isCompleted }
+        assertEquals("42", next.await().posts.single().id)
+        assertEquals(before, RankingBrowserShadow.documents.size)
+        assertEquals(2, RankingBrowserShadow.cleanups)
+        assertEquals(0, RankingBrowserShadow.activeSlots)
+    }
+
+    @Test fun searchFailuresAndUnusableRowsFallBackToTheRequestedDocument() = runBlocking<Unit> {
+        warm()
+        val url = "$ORIGIN/bbs/search.php?stx=fixture&onetable=javfc2&page=1"
+        for (reply in listOf(
+            Reply(403, url, "ignore"),
+            Reply(200, url, "Just a moment..."),
+            Reply(200, url.replace("page=1", "page=2"), "usable"),
+            Reply(200, url, "<body>placeholder</body>"),
+        )) {
+            RankingBrowserShadow.reply = reply
+            val result = async(Dispatchers.Default) { transport.fetchSearchPage(url, null) { it == "usable" } }
+            waitUntil { result.isCompleted }
+            assertTrue(result.await().contains("NAVIGATION_RESULT"))
+            assertEquals(0, RankingBrowserShadow.activeSlots)
+        }
+        assertEquals(4, RankingBrowserShadow.starts)
+    }
+
     @Test fun ordinaryDetailFetchKeepsNavigationAndDoesNotUseRankingScript() = runBlocking<Unit> {
         warm()
         val before = RankingBrowserShadow.documents.size
@@ -272,7 +336,7 @@ class RankingBrowserShadow : ShadowWebView() {
             }
             script.contains("delete window[key]") -> {
                 cleanups += 1
-                activeSlots = 0
+                if (startAccepted) activeSlots--
                 pendingInvalidSnapshot = invalidPreviousIdentityMode.isNotEmpty()
                 return callback.onReceiveValue("null")
             }

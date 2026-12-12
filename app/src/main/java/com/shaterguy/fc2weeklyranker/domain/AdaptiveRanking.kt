@@ -66,12 +66,14 @@ object AdaptiveRanking {
         val intervals = collectIntervals(histories, nowEpochMillis)
         val intervalRateCap = robustRateCap(intervals.map { it.ratePerHour })
         val cappedIntervals = intervals.map { it.copy(ratePerHour = it.ratePerHour.coerceAtMost(intervalRateCap)) }
-        val intervalPostCount = cappedIntervals.mapTo(hashSetOf()) { it.postId }.size
+        val intervalsByPost = cappedIntervals.groupBy { it.postId }
+        val intervalPostCount = intervalsByPost.size
         val trendPrior = cappedIntervals.map { it.ratePerHour }.takeIf { intervalPostCount >= 3 && it.isNotEmpty() }?.let(::median)
-        val observedCommentRates = posts.mapNotNull { post ->
+        val observedCommentRates = Percentiles(posts.mapNotNull { post ->
             latestByPost[post.id]?.let { observation -> coldDailyRate(post, observation.commentCount, observation.observedAtEpochMillis) }
-        }
-        val legacyRates = posts.map { it.dailyRate.coerceAtLeast(0.0) }
+        })
+        val legacyRates = Percentiles(posts.map { it.dailyRate.coerceAtLeast(0.0) })
+        val learnedByPost = sameAgePopularities(posts, histories, globalGrowthSlope, nowEpochMillis)
 
         data class Working(
             val post: PostEntity,
@@ -85,15 +87,15 @@ object AdaptiveRanking {
         val working = posts.map { post ->
             val latest = latestByPost[post.id]
             val commentCount = latest?.commentCount
-            val coldPopularity = if (latest != null && observedCommentRates.isNotEmpty()) {
-                percentile(coldDailyRate(post, latest.commentCount, latest.observedAtEpochMillis), observedCommentRates)
+            val coldPopularity = if (latest != null) {
+                observedCommentRates.of(coldDailyRate(post, latest.commentCount, latest.observedAtEpochMillis))
             } else {
-                percentile(post.dailyRate.coerceAtLeast(0.0), legacyRates)
+                legacyRates.of(post.dailyRate.coerceAtLeast(0.0))
             }
-            val learned = if (latest != null) sameAgePopularity(post, latest, histories, globalGrowthSlope, nowEpochMillis) else null
+            val learned = learnedByPost[post.id]
             val popularityConfidence = learned?.second ?: 0.0
             val popularity = 100.0 * if (learned == null) coldPopularity else (1.0 - popularityConfidence) * coldPopularity + popularityConfidence * learned.first
-            val ownIntervals = cappedIntervals.filter { it.postId == post.id }
+            val ownIntervals = intervalsByPost[post.id].orEmpty()
             val trendObserved = ownIntervals.isNotEmpty()
             val latestObservedAt = latest?.observedAtEpochMillis
             val freshness = freshnessDecay(latestObservedAt, nowEpochMillis)
@@ -106,9 +108,9 @@ object AdaptiveRanking {
             }
             Working(post, commentCount, popularity, popularityConfidence, trendRaw, trendObserved)
         }
-        val positiveTrendValues = working.map { it.trendRaw.coerceAtLeast(0.0) }
+        val positiveTrendValues = Percentiles(working.map { it.trendRaw.coerceAtLeast(0.0) })
         return working.map { item ->
-            val trendScore = if (item.trendRaw <= 0.0) 0.0 else 100.0 * percentile(item.trendRaw, positiveTrendValues)
+            val trendScore = if (item.trendRaw <= 0.0) 0.0 else 100.0 * positiveTrendValues.of(item.trendRaw)
             RankedPost(item.post, item.commentCount, item.popularity.coerceIn(0.0, 100.0), trendScore.coerceIn(0.0, 100.0), item.confidence.coerceIn(0.0, 1.0), item.trendObserved)
         }.sortedWith(
             compareByDescending<RankedPost> { if (mode == RankingMode.POPULARITY) it.popularityScore else it.trendingScore }
@@ -119,36 +121,73 @@ object AdaptiveRanking {
         )
     }
 
-    private fun sameAgePopularity(
-        post: PostEntity,
-        target: RankObservationEntity,
+    private fun sameAgePopularities(
+        posts: List<PostEntity>,
         histories: Map<String, List<RankObservationEntity>>,
         globalGrowthSlope: Double,
         nowEpochMillis: Long,
-    ): Pair<Double, Double>? {
-        val targetX = logAge(target.postedAtEpochMillis, target.observedAtEpochMillis)
-        data class Peer(val adjustedComments: Double, val weight: Double)
-        val peers = histories.asSequence().filter { (postId, _) -> postId != post.id }.mapNotNull { (_, history) ->
-            val peer = history.minByOrNull { observation -> abs(logAge(observation.postedAtEpochMillis, observation.observedAtEpochMillis) - targetX) } ?: return@mapNotNull null
-            val peerX = logAge(peer.postedAtEpochMillis, peer.observedAtEpochMillis)
-            val distance = abs(peerX - targetX)
-            if (distance > 1.5) return@mapNotNull null
-            val correction = (globalGrowthSlope * (targetX - peerX)).coerceIn(-MAX_LOG_AGE_CORRECTION, MAX_LOG_AGE_CORRECTION)
-            val adjusted = expm1((ln1p(peer.commentCount.toDouble()) + correction).coerceAtLeast(0.0))
-            val freshnessDays = max(0.0, (nowEpochMillis - peer.observedAtEpochMillis) / DAY_MILLIS.toDouble())
-            Peer(adjusted, exp(-distance / 0.55) * exp(-LN_2 * freshnessDays / 30.0))
-        }.filter { it.weight > 0.01 }.toList()
-        if (peers.isEmpty()) return null
-        val totalWeight = peers.sumOf { it.weight }
-        if (totalWeight <= 0.0) return null
-        val belowWeight = peers.sumOf { peer -> when { peer.adjustedComments < target.commentCount -> peer.weight; peer.adjustedComments == target.commentCount.toDouble() -> peer.weight * 0.5; else -> 0.0 } }
-        val learnedPercentile = (belowWeight / totalWeight).coerceIn(0.0, 1.0)
-        val effectivePeers = totalWeight.coerceAtMost(peers.size.toDouble())
-        return learnedPercentile to effectivePeers / (effectivePeers + 20.0)
+    ): Map<String, Pair<Double, Double>> {
+        // A refresh samples every post at one instant. Posts of the same age have
+        // exactly the same nearest peer observations and growth corrections.
+        val visible = posts.mapTo(hashSetOf()) { it.id }
+        val latest = histories.values.map { it.last() }
+        val groups = latest.indices.filter { latest[it].postId in visible }.groupBy {
+            logAge(latest[it].postedAtEpochMillis, latest[it].observedAtEpochMillis)
+        }
+        if (groups.isEmpty()) return emptyMap()
+
+        data class Sample(val age: Double, val logCount: Double, val freshness: Double)
+        val samples = histories.values.map { history ->
+            history.map { point ->
+                val days = max(0.0, (nowEpochMillis - point.observedAtEpochMillis) / DAY_MILLIS.toDouble())
+                Sample(
+                    logAge(point.postedAtEpochMillis, point.observedAtEpochMillis),
+                    ln1p(point.commentCount.toDouble()),
+                    exp(-LN_2 * days / 30.0),
+                )
+            }
+        }
+        val result = hashMapOf<String, Pair<Double, Double>>()
+        for ((targetX, group) in groups) {
+            val targets = group.toIntArray()
+            val counts = DoubleArray(targets.size) { latest[targets[it]].commentCount.toDouble() }
+            val total = DoubleArray(targets.size)
+            val below = DoubleArray(targets.size)
+            val sizes = IntArray(targets.size)
+            // Keep the original history order for floating-point addition. Subtracting
+            // self from a group total can change the last bit and break tied scores.
+            for ((index, history) in samples.withIndex()) {
+                val peer = history.minByOrNull { abs(it.age - targetX) } ?: continue
+                val distance = abs(peer.age - targetX)
+                if (distance > 1.5) continue
+                val weight = exp(-distance / 0.55) * peer.freshness
+                if (weight <= 0.01) continue
+                val correction = (globalGrowthSlope * (targetX - peer.age)).coerceIn(-MAX_LOG_AGE_CORRECTION, MAX_LOG_AGE_CORRECTION)
+                val adjusted = expm1((peer.logCount + correction).coerceAtLeast(0.0))
+                for (i in targets.indices) {
+                    if (index == targets[i]) continue
+                    sizes[i]++
+                    total[i] += weight
+                    below[i] += when {
+                        adjusted < counts[i] -> weight
+                        adjusted == counts[i] -> weight * 0.5
+                        else -> 0.0
+                    }
+                }
+            }
+            for (i in targets.indices) {
+                if (total[i] <= 0.0) continue
+                val percentile = (below[i] / total[i]).coerceIn(0.0, 1.0)
+                val effective = total[i].coerceAtMost(sizes[i].toDouble())
+                result[latest[targets[i]].postId] = percentile to effective / (effective + 20.0)
+            }
+        }
+        return result
     }
 
     private fun learnedGrowthSlope(histories: Map<String, List<RankObservationEntity>>): Double {
         val perPostSlopes = histories.values.mapNotNull { history ->
+            if (history.size < 2) return@mapNotNull null
             val slopes = history.zipWithNext().mapNotNull { (first, second) ->
                 if (second.commentCount < first.commentCount) return@mapNotNull null
                 if (first.postedAtEpochMillis != second.postedAtEpochMillis) return@mapNotNull null
@@ -169,6 +208,7 @@ object AdaptiveRanking {
 
     private fun collectIntervals(histories: Map<String, List<RankObservationEntity>>, nowEpochMillis: Long): List<TrendInterval> = buildList {
         histories.forEach { (postId, history) ->
+            if (history.size < 2) return@forEach
             history.zipWithNext().forEach { (first, second) ->
                 if (first.postedAtEpochMillis != second.postedAtEpochMillis) return@forEach
                 val elapsedHours = (second.observedAtEpochMillis - first.observedAtEpochMillis) / HOUR_MILLIS.toDouble()
@@ -222,7 +262,12 @@ object AdaptiveRanking {
         return true
     }
 
-    private fun deduplicate(values: List<RankObservationEntity>): List<RankObservationEntity> = values.groupBy { it.observedBucketEpochMillis }.values.mapNotNull { bucket -> bucket.maxByOrNull { it.observedAtEpochMillis } }.sortedBy { it.observedAtEpochMillis }
+    private fun deduplicate(values: List<RankObservationEntity>): List<RankObservationEntity> {
+        if (values.size < 2) return values
+        return values.groupBy { it.observedBucketEpochMillis }.values
+            .mapNotNull { bucket -> bucket.maxByOrNull { it.observedAtEpochMillis } }
+            .sortedBy { it.observedAtEpochMillis }
+    }
 
     private fun coldDailyRate(post: PostEntity, comments: Int, atEpochMillis: Long): Double {
         val elapsedDays = max(1.0, (atEpochMillis - post.postedAtEpochMillis).coerceAtLeast(0L) / DAY_MILLIS.toDouble())
@@ -240,12 +285,24 @@ object AdaptiveRanking {
         return exp(-LN_2 * hoursOld / 48.0)
     }
 
-    private fun percentile(value: Double, population: List<Double>): Double {
-        val finite = population.filter { it.isFinite() }
-        if (finite.isEmpty()) return 0.5
-        var below = 0.0
-        finite.forEach { peer -> below += when { peer < value -> 1.0; peer == value -> 0.5; else -> 0.0 } }
-        return (below / finite.size).coerceIn(0.0, 1.0)
+    private class Percentiles(population: List<Double>) {
+        private val values = population.filter { it.isFinite() }.toDoubleArray().apply { sort() }
+
+        fun of(value: Double): Double {
+            if (values.isEmpty()) return 0.5
+            // The midpoint of the strict and inclusive ranks gives half credit for ties.
+            return 0.5 * (countBelow(value, false) + countBelow(value, true)) / values.size
+        }
+
+        private fun countBelow(value: Double, inclusive: Boolean): Int {
+            var low = 0
+            var high = values.size
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (values[mid] < value || (inclusive && values[mid] == value)) low = mid + 1 else high = mid
+            }
+            return low
+        }
     }
 
     private fun median(values: List<Double>): Double {

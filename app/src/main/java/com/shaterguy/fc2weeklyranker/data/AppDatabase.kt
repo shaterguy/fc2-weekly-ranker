@@ -220,7 +220,7 @@ interface RankObservationDao {
     fun observeDataset(datasetKey: String): Flow<List<RankObservationEntity>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertIgnore(observation: RankObservationEntity): Long
+    suspend fun insertIgnore(observations: List<RankObservationEntity>): List<Long>
 
     @Query(
         """
@@ -245,8 +245,9 @@ interface RankObservationDao {
 
     @Transaction
     suspend fun upsertNewest(observations: List<RankObservationEntity>) {
-        observations.forEach { observation ->
-            if (insertIgnore(observation) == -1L) {
+        insertIgnore(observations).forEachIndexed { index, rowId ->
+            if (rowId == -1L) {
+                val observation = observations[index]
                 updateIfNewer(
                     datasetKey = observation.datasetKey,
                     postId = observation.postId,
@@ -258,6 +259,15 @@ interface RankObservationDao {
             }
         }
     }
+
+    @Query(
+        """
+        SELECT postId FROM rank_observations
+        WHERE datasetKey = :datasetKey AND postId IN (:ids)
+        GROUP BY postId HAVING COUNT(*) > :keep
+        """,
+    )
+    suspend fun overLimit(datasetKey: String, ids: List<String>, keep: Int): List<String>
 
     @Query("DELETE FROM rank_observations WHERE observedAtEpochMillis < :cutoffEpochMillis")
     suspend fun deleteOlderThan(cutoffEpochMillis: Long)

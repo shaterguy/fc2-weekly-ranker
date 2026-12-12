@@ -92,7 +92,7 @@ internal abstract class SearchDao {
     protected abstract suspend fun upsertSession(session: SearchSessionEntity)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    protected abstract suspend fun insertResults(results: List<SearchResultEntity>)
+    protected abstract suspend fun insertResults(results: List<SearchResultEntity>): List<Long>
 
     @Query(
         """
@@ -211,24 +211,27 @@ internal abstract class SearchDao {
         }
         if (posts.isNotEmpty()) {
             val baseSequence = page.toLong() * PAGE_SEQUENCE_STRIDE
-            posts.forEachIndexed { index, post ->
+            val rows = posts.mapIndexed { index, post ->
                 require(post.occurrenceCount >= 1)
-                val updated = updateResultCounts(token, post.id, post.occurrenceCount, post.commentCount, post.recommendationCount)
-                if (updated == 0) {
-                    insertResults(
-                        listOf(
-                            SearchResultEntity(
-                                sessionToken = token,
-                                postId = post.id,
-                                url = post.url,
-                                title = post.title,
-                                sequence = baseSequence + index,
-                                occurrenceCount = post.occurrenceCount,
-                                commentCount = post.commentCount,
-                                recommendationCount = post.recommendationCount,
-                            ),
-                        ),
-                    )
+                SearchResultEntity(
+                    sessionToken = token,
+                    postId = post.id,
+                    url = post.url,
+                    title = post.title,
+                    sequence = baseSequence + index,
+                    occurrenceCount = post.occurrenceCount,
+                    commentCount = post.commentCount,
+                    recommendationCount = post.recommendationCount,
+                )
+            }
+            // Room returns -1 only for ignored rows. Retain the first title and
+            // sequence, merging counts only when the token already contains this ID.
+            insertResults(rows).forEachIndexed { index, rowId ->
+                if (rowId == -1L) {
+                    val row = rows[index]
+                    check(updateResultCounts(
+                        token, row.postId, row.occurrenceCount, row.commentCount, row.recommendationCount,
+                    ) == 1)
                 }
             }
         }

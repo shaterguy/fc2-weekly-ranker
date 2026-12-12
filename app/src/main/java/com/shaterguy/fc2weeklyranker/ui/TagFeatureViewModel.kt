@@ -51,6 +51,7 @@ class TagFeatureViewModel(application: Application) : AndroidViewModel(applicati
     private var currentMode = ContentMode.FC2
     private var modeVersion = 0L
     private var tagSearchVersion = 0L
+    private var completedTag: Pair<String, String>? = null
     private var detailVersion = 0L
     private var tagSearchJob: Job? = null
     private var favoriteTagsJob: Job? = null
@@ -95,6 +96,9 @@ class TagFeatureViewModel(application: Application) : AndroidViewModel(applicati
         val searchVersion = tagSearchVersion
         val startModeVersion = modeVersion
         val requestMode = currentMode
+        val previous = mutableTagResults.value
+        val previousKey = completedTag
+        completedTag = null
         mutableTagQuery.value = term
         mutableTagResults.value = emptyList()
         mutableTagMessage.value = null
@@ -105,11 +109,13 @@ class TagFeatureViewModel(application: Application) : AndroidViewModel(applicati
         tagSearchJob = viewModelScope.launch {
             try {
                 val baseUrl = repo.settings.baseUrl(requestMode).first()
-                tagSearchStreamer.search(baseUrl, term, requestMode.boardTable).collect { snapshot ->
+                if (!isCurrentTagRequest(searchVersion, startModeVersion, requestMode)) return@launch
+                if (previousKey == (baseUrl to term) && previous.isNotEmpty()) {
+                    mutableTagResults.value = previous
+                }
+                tagSearchStreamer.search(baseUrl, term, requestMode.boardTable, requestMode::localPostId).collect { snapshot ->
                     if (!isCurrentTagRequest(searchVersion, startModeVersion, requestMode)) return@collect
-                    mutableTagResults.value = snapshot.posts.map { post ->
-                        post.copy(id = requestMode.localPostId(post.id))
-                    }
+                    mutableTagResults.value = snapshot.posts
                     mutableTagProgress.value = TagSearchProgress(
                         completedPages = snapshot.completedPages,
                         totalPages = snapshot.totalPages,
@@ -117,11 +123,13 @@ class TagFeatureViewModel(application: Application) : AndroidViewModel(applicati
                     mutableTagMessage.value = null
                 }
                 if (!isCurrentTagRequest(searchVersion, startModeVersion, requestMode)) return@launch
+                completedTag = baseUrl to term
                 mutableTagMessage.value = if (mutableTagResults.value.isEmpty()) "태그 검색 결과가 없습니다." else null
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
                 if (isCurrentTagRequest(searchVersion, startModeVersion, requestMode)) {
+                    if (mutableTagProgress.value == null) mutableTagResults.value = emptyList()
                     val prefix = if (mutableTagResults.value.isEmpty()) "태그 검색 실패" else "태그 검색 일부 완료"
                     mutableTagMessage.value = "$prefix: ${safeApplicationFailureMessage(error)}"
                 }
@@ -229,6 +237,7 @@ class TagFeatureViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun clearTagFeatureState() {
+        completedTag = null
         tagSearchVersion += 1
         tagSearchJob?.cancel()
         tagSearchJob = null

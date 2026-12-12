@@ -248,7 +248,11 @@ fun SearchScreen(
                             style = MaterialTheme.typography.bodySmall,
                         )
                     } else {
-                        Text("검색 범위를 확인하는 중…", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            if (current?.showingPrevious == true) "이전 결과를 표시하고 있습니다. 최신 결과를 확인 중입니다."
+                            else "검색 범위를 확인하는 중…",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                     }
                 }
                 TextButton(onClick = vm::cancelSearch, enabled = !cancelling) {

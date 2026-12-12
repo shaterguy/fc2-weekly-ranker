@@ -19,6 +19,9 @@ import com.shaterguy.fc2weeklyranker.search.SearchRecoveryPolicy
 import com.shaterguy.fc2weeklyranker.search.SearchStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +45,7 @@ data class SearchProgress(
     val query: String,
     val completedPages: Int,
     val totalPages: Int,
+    val showingPrevious: Boolean = false,
 )
 
 internal data class SavedApplicationOrigin(
@@ -145,6 +149,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableSearchProgress = MutableStateFlow<SearchProgress?>(null)
     private val mutableSearchOpeningPostId = MutableStateFlow<String?>(null)
     private var currentSearchToken: String? = null
+    private var submittedToken: String? = null
+    private var completedQuery: Pair<SavedApplicationOrigin, String>? = null
     private val retryCoordinator = ForegroundRetryCoordinator()
     private val refreshOperations = LatestOperationTracker()
     private val uiOperations = LatestOperationTracker()
@@ -184,7 +190,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.posts(anchor, index, mode)
     }.map { currentPosts ->
         rankingVisiblePosts(currentPosts)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val rankedPosts = mutableContentMode.flatMapLatest { mode ->
         val observationsForSort = rankingMode.flatMapLatest { sort ->
             val effectiveSort = if (mode != ContentMode.LTX && sort == RankingMode.RECOMMENDATIONS) {
@@ -193,7 +199,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.rankingObservations(mode, effectiveSort == RankingMode.RECOMMENDATIONS)
                 .map { effectiveSort to it }
         }
-        combine(posts, anchorEpochMillis, observationsForSort) { currentPosts, anchor, (sort, observations) ->
+        combine(posts, anchorEpochMillis, observationsForSort) { currentPosts, anchor, data ->
+            Triple(currentPosts, anchor, data)
+        }.conflate().map { (currentPosts, anchor, data) ->
+            val (sort, observations) = data
             AdaptiveRanking.rank(
                 currentPosts.filter { it.sourceKey == mode.sourceKey },
                 observations,
@@ -201,7 +210,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 anchorEpochMillis = anchor,
             )
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList<RankedPost>())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList<RankedPost>())
     private val modeFavorites = mutableContentMode.flatMapLatest { mode -> repo.favorites(mode) }
     val favorites = combine(mutableContentMode, modeFavorites) { mode, currentFavorites ->
         currentFavorites.filter { it.sourceKey == mode.sourceKey }
@@ -234,12 +243,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mutableContentMode.flatMapLatest { mode ->
                 combine(
                     searchDao.observeSession(mode.sourceKey),
-                    searchDao.observeResults(mode.sourceKey),
-                ) { session, results -> Triple(mode, session, results) }
-            }.collect { (mode, session, results) ->
+                    searchDao.observeResults(mode.sourceKey).map { rows ->
+                        rows.firstOrNull()?.sessionToken to rows.map { it.toRemote() }
+                    },
+                ) { session, (token, results) ->
+                    Triple(mode, session, if (session?.token == token) results else emptyList())
+                }
+            }.flowOn(Dispatchers.Default).collect { (mode, session, results) ->
                 if (mode != mutableContentMode.value) return@collect
+                if (submittedToken != null && session?.token != submittedToken) return@collect
                 currentSearchToken = session?.token
-                mutableSearchResults.value = results.map { it.toRemote() }
+                val origin = currentApplicationOrigin()
+                val key = if (session != null && origin != null && origin.baseUrl == session.baseUrl && origin.mode == mode) {
+                    origin to session.query
+                } else null
+                val keepPrevious = key != null && key == completedQuery &&
+                    session?.status == SearchStatus.RUNNING && results.isEmpty()
+                if (!keepPrevious) {
+                    mutableSearchResults.value = results
+                    completedQuery = key.takeIf { session?.status == SearchStatus.COMPLETED && results.isNotEmpty() }
+                }
                 searchLoading.value = session?.status == SearchStatus.RUNNING
                 if (session?.status != SearchStatus.RUNNING) searchCancelling.value = false
                 mutableSearchProgress.value = session?.let {
@@ -247,6 +270,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         query = it.query,
                         completedPages = (it.nextPage - 1).coerceAtLeast(0),
                         totalPages = it.totalPages.coerceAtLeast(0),
+                        showingPrevious = keepPrevious,
                     )
                 }
                 val sessionMessage = when {
@@ -299,6 +323,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         page.value = 0
         localAnchor.value = null
         currentSearchToken = null
+        submittedToken = null
+        completedQuery = null
         mutableSearchResults.value = emptyList()
         mutableSearchMessage.value = null
         mutableFailedSearchOrigin.value = null
@@ -441,14 +467,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uiOperations.next()
         loading.value = false
         mutableMessage.value = null
-        mutableSearchResults.value = emptyList()
+        val repeat = completedQuery == (savedOrigin to term) && mutableSearchResults.value.isNotEmpty()
+        if (!repeat) {
+            completedQuery = null
+            mutableSearchResults.value = emptyList()
+        }
         mutableSearchMessage.value = null
         mutableFailedSearchOrigin.value = null
-        mutableSearchProgress.value = SearchProgress(term, 0, 0)
+        mutableSearchProgress.value = SearchProgress(term, 0, 0, showingPrevious = repeat)
         searchLoading.value = true
 
         val schedule = AppGraph.searchScheduler.start(term, savedOrigin.baseUrl, mode)
         currentSearchToken = schedule.request.token
+        submittedToken = schedule.request.token
         if (!schedule.scheduled) {
             searchLoading.value = false
             mutableSearchMessage.value = "검색 실패: 백그라운드 검색 작업을 시작하지 못했습니다."
@@ -487,7 +518,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (session.status != SearchStatus.RUNNING) return@launch
             val active = AppGraph.searchScheduler.isActive(session.token)
             if (SearchRecoveryPolicy.shouldInterrupt(session.status, active)) {
-                AppGraph.searchScheduler.cancelActive()
+                AppGraph.searchScheduler.cancel(session.token)
                 searchDao.interrupt(session.token, System.currentTimeMillis())
             }
         }

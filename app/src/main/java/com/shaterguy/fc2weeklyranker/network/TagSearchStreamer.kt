@@ -11,13 +11,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.util.LinkedHashMap
+import java.util.TreeMap
 
 data class TagSearchSnapshot(
     val posts: List<RemoteTagPost>,
@@ -40,30 +42,37 @@ class TagSearchStreamer(
         baseUrl: String,
         query: String,
         boardTable: String = "javc",
+        localId: (String) -> String = { it },
     ): Flow<TagSearchSnapshot> = flow {
         val term = query.trim()
         require(term.isNotEmpty()) { "태그를 입력해 주세요." }
 
         val firstUrl = parser.buildTagSearchUrl(baseUrl, term, 1, boardTable)
         val first = withContextIo {
-            parser.parseTagPage(parser.fetchApplicationPage(firstUrl), firstUrl, boardTable)
+            parser.readTagPage(firstUrl, null, boardTable)
         }
-        val pages = mutableMapOf(1 to first)
+        val ordered = TreeMap<Long, RemoteTagPost>()
+        val positionById = hashMapOf<String, Long>()
+        var completed = 0
         var discoveredLastPage = first.totalPages
 
-        fun snapshot(): TagSearchSnapshot {
-            val out = LinkedHashMap<String, RemoteTagPost>()
-            pages.toSortedMap().values.forEach { page ->
-                page.posts.forEach { post -> out.putIfAbsent(post.id, post) }
+        // Out-of-order arrivals still take their canonical page/row position.
+        // Only inspect and localize the new rows, retaining earlier duplicates.
+        fun append(page: Int, parsed: TagPage): TagSearchSnapshot {
+            parsed.posts.forEachIndexed { index, post ->
+                val position = (page.toLong() shl 32) + index
+                val existing = positionById[post.id]
+                if (existing == null || existing > position) {
+                    if (existing != null) ordered.remove(existing)
+                    positionById[post.id] = position
+                    val id = localId(post.id)
+                    ordered[position] = if (id == post.id) post else post.copy(id = id)
+                }
             }
-            return TagSearchSnapshot(
-                posts = out.values.toList(),
-                completedPages = pages.size,
-                totalPages = discoveredLastPage,
-            )
+            return TagSearchSnapshot(ordered.values.toList(), ++completed, discoveredLastPage)
         }
 
-        emit(snapshot())
+        emit(append(1, first))
         if (discoveredLastPage <= 1) return@flow
 
         coroutineScope {
@@ -75,7 +84,7 @@ class TagSearchStreamer(
                     val currentPage = nextPage++
                     inFlight[currentPage] = async(ioDispatcher) {
                         val pageUrl = parser.buildTagSearchUrl(baseUrl, term, currentPage, boardTable)
-                        parser.parseTagPage(parser.fetchApplicationPage(pageUrl, firstUrl), pageUrl, boardTable)
+                        parser.readTagPage(pageUrl, firstUrl, boardTable)
                     }
                 }
             }
@@ -89,13 +98,12 @@ class TagSearchStreamer(
                     }
                 }
                 inFlight.remove(completedPage)
-                pages[completedPage] = parsed
                 discoveredLastPage = maxOf(discoveredLastPage, parsed.totalPages)
-                emit(snapshot())
                 launchMore()
+                emit(append(completedPage, parsed))
             }
         }
-    }
+    }.flowOn(ioDispatcher).buffer(0)
 
     private suspend fun <T> withContextIo(block: suspend () -> T): T =
         kotlinx.coroutines.withContext(ioDispatcher) { block() }

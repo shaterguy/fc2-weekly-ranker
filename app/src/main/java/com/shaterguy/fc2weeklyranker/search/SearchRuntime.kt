@@ -25,14 +25,17 @@ import com.shaterguy.fc2weeklyranker.network.retryTransientGet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -252,22 +255,51 @@ internal object SearchNotifications {
 internal enum class SearchRunResult { COMPLETED, FAILED, STALE }
 
 internal object SearchRunner {
+    private const val PAGE_WINDOW = 4
+
     suspend fun run(request: SearchRequest, network: Network? = null): SearchRunResult {
         val dao = AppGraph.searchDatabase.searchDao()
-        var session = dao.prepareSession(request)
         val client = BackgroundSearchClient(AppGraph.httpClient, AppGraph.sourceClient, network)
+        return runPages(request, dao) { page ->
+            client.searchPage(request.baseUrl, request.query, page, request.mode)
+        }
+    }
+
+    // Observe errors in page order. A failed speculative read must not cancel a
+    // preceding page before its results and resume cursor have been committed.
+    internal suspend fun runPages(
+        request: SearchRequest,
+        dao: SearchDao,
+        fetch: suspend (Int) -> SearchPage,
+    ): SearchRunResult = supervisorScope {
+        var session = dao.prepareSession(request)
         val startedAtNanos = System.nanoTime()
-        var page = session.nextPage.coerceAtLeast(1)
-        var totalPages = session.totalPages.coerceAtLeast(0)
+        val pending = mutableMapOf<Int, Deferred<SearchPage>>()
+        var totalPages = session.totalPages.coerceAtLeast(1)
         val mode = request.mode
 
         try {
-            while (true) {
+            while (session.token == request.token && session.status == SearchStatus.RUNNING) {
                 currentCoroutineContext().ensureActive()
+                val page = session.nextPage.coerceAtLeast(1)
+                totalPages = maxOf(totalPages, session.totalPages)
+                SearchRuntimePolicy.validateTotalPages(totalPages)
+                // The last transaction may already have succeeded before a restart.
+                if (page > totalPages) {
+                    val completed = dao.complete(request.token, System.currentTimeMillis())
+                    return@supervisorScope if (completed == 1) SearchRunResult.COMPLETED else SearchRunResult.STALE
+                }
                 SearchRuntimePolicy.ensureWithinRuntime(startedAtNanos, System.nanoTime())
-                val parsed = client.searchPage(request.baseUrl, request.query, page, mode)
+                // A concurrent restart of the same token can advance the durable cursor.
+                pending.keys.filter { it < page }.forEach { pending.remove(it)?.cancel() }
+                for (number in page..minOf(totalPages, page + PAGE_WINDOW - 1)) {
+                    pending.getOrPut(number) { async { fetch(number) } }
+                }
+                val parsed = pending.getValue(page).await()
+                pending.remove(page)
+                currentCoroutineContext().ensureActive()
                 SearchRuntimePolicy.validateTotalPages(parsed.totalPages)
-                totalPages = maxOf(totalPages, parsed.totalPages, page)
+                totalPages = maxOf(totalPages, parsed.totalPages)
                 val localizedPosts = parsed.posts.map { post ->
                     post.copy(id = mode.localPostId(post.id))
                 }
@@ -279,24 +311,18 @@ internal object SearchRunner {
                     updatedAt = System.currentTimeMillis(),
                     sourceKey = request.sourceKey,
                 )
-                if (!stored) return SearchRunResult.STALE
-                if (page >= totalPages) {
-                    dao.complete(request.token, System.currentTimeMillis())
-                    return SearchRunResult.COMPLETED
-                }
-                page += 1
-                session = dao.currentSession(request.sourceKey) ?: return SearchRunResult.STALE
-                if (session.token != request.token || session.status != SearchStatus.RUNNING) {
-                    return SearchRunResult.STALE
-                }
-                page = maxOf(page, session.nextPage)
+                if (!stored) break
+                session = dao.currentSession(request.sourceKey) ?: break
             }
+            SearchRunResult.STALE
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
             val message = safeApplicationFailureMessage(error)
-            dao.fail(request.token, message, System.currentTimeMillis())
-            return SearchRunResult.FAILED
+            val failed = dao.fail(request.token, message, System.currentTimeMillis())
+            if (failed == 1) SearchRunResult.FAILED else SearchRunResult.STALE
+        } finally {
+            pending.values.forEach { it.cancel() }
         }
     }
 }
@@ -325,11 +351,7 @@ internal class BackgroundSearchClient(
     ): SearchPage = withContext(Dispatchers.IO) {
         val pageUrl = parser.buildSearchUrl(baseUrl, query, page, mode.boardTable)
         val firstUrl = parser.buildSearchUrl(baseUrl, query, 1, mode.boardTable)
-        val html = parser.fetchApplicationPage(
-            pageUrl,
-            firstUrl.takeIf { page > 1 },
-        )
-        parser.parseSearchPage(html, pageUrl)
+        parser.readSearchPage(pageUrl, firstUrl.takeIf { page > 1 })
     }
 }
 

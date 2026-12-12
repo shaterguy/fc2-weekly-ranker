@@ -20,6 +20,8 @@ import com.shaterguy.fc2weeklyranker.download.VideoDownloadWorker
 import com.shaterguy.fc2weeklyranker.network.AvseeClient
 import com.shaterguy.fc2weeklyranker.network.BaseUrlPolicy
 import com.shaterguy.fc2weeklyranker.network.RemotePost
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -156,13 +158,13 @@ class AppRepository(private val context: Context, private val db: AppDatabase, v
         anchorMillis: Long,
         force: Boolean,
         mode: ContentMode,
-    ) {
+    ) = withContext(Dispatchers.Default) {
+        val baseUrl = settings.baseUrl(mode).first()
         val anchor = Instant.ofEpochMilli(anchorMillis)
         val window = windowFor(anchor, pageIndex)
-        val baseUrl = settings.baseUrl(mode).first()
         val datasetKey = rankDatasetKey(baseUrl, mode)
         val coverageKey = coverageKey(baseUrl, anchorMillis, pageIndex, mode)
-        if (!force && settings.isRankingWindowCovered(coverageKey)) return
+        if (!force && settings.isRankingWindowCovered(coverageKey)) return@withContext
 
         val knownDates = db.postDao().knownPostDates(mode.sourceKey).associate { known ->
             mode.remotePostId(known.id) to Instant.ofEpochMilli(known.postedAtEpochMillis).atZone(SEOUL).toLocalDate()
@@ -227,8 +229,14 @@ class AppRepository(private val context: Context, private val db: AppDatabase, v
             observationDao.deleteOlderThan(now - OBSERVATION_RETENTION_MILLIS)
             if (observations.isNotEmpty()) {
                 observationDao.upsertNewest(observations)
-                observations.mapTo(linkedSetOf()) { it.datasetKey to it.postId }.forEach { (key, postId) ->
-                    observationDao.trimPost(key, postId, MAX_OBSERVATIONS_PER_POST)
+                // Most posts are below the retention cap. Check in batches within
+                // SQLite's bind limit and trim only the rows that need it.
+                observations.groupBy({ it.datasetKey }, { it.postId }).forEach { (key, ids) ->
+                    ids.distinct().chunked(900).forEach { batch ->
+                        observationDao.overLimit(key, batch, MAX_OBSERVATIONS_PER_POST).forEach { postId ->
+                            observationDao.trimPost(key, postId, MAX_OBSERVATIONS_PER_POST)
+                        }
+                    }
                 }
             }
             observationDao.trimDataset(datasetKey, MAX_OBSERVATIONS_TOTAL)
